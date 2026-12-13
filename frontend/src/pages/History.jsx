@@ -2,6 +2,7 @@
 // History page
 // Top: date range filter (GET /api/sessions with start and end).
 // Table: one row per session, newest first. Click a row to open it.
+// A link like /history?session=210 opens that session directly.
 // Detail card for the opened session:
 //   - edit start time and duration (PUT /api/sessions/:id)
 //   - edit, add, or delete sets (shared ExerciseBlock)
@@ -9,7 +10,8 @@
 //   - save the session as a new plan
 //   - delete the session (MySQL sets and MongoDB note)
 // ------------------------------------------------------------
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import * as api from '../api'
 import { useUser } from '../UserContext'
 import ExerciseBlock, { blocksFromSets } from '../components/ExerciseBlock'
@@ -289,13 +291,15 @@ function SessionDetail({ sessionId, user, onClose, onListChanged }) {
 // ---------- The page ----------
 export default function History() {
   const { user } = useUser()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [start, setStart] = useState(daysAgo(29))
   const [end, setEnd] = useState(daysAgo(0))
   const [sessions, setSessions] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
   const [message, setMessage] = useState(null)
-  const [openId, setOpenId] = useState(null)
+  // ?session=ID in the address opens that session (links from the Muscle Map)
+  const [openId, setOpenId] = useState(() => Number(searchParams.get('session')) || null)
 
   const loadList = useCallback(async () => {
     if (!user) return
@@ -314,11 +318,22 @@ export default function History() {
     loadList()
   }, [loadList])
 
-  // Switching users closes the open session
+  // Switching from one user to another closes the open session.
+  // Users loading for the first time does not, so a ?session=ID link stays open.
+  const previousUserId = useRef(user?.user_id ?? null)
   useEffect(() => {
-    setOpenId(null)
-    setMessage(null)
+    const id = user?.user_id ?? null
+    if (previousUserId.current !== null && id !== previousUserId.current) {
+      setOpenId(null)
+      setMessage(null)
+    }
+    previousUserId.current = id
   }, [user])
+
+  // Clear ?session=ID from the address once it has been used
+  useEffect(() => {
+    if (searchParams.get('session')) setSearchParams({}, { replace: true })
+  }, [searchParams, setSearchParams])
 
   const onListChanged = useCallback(
     (msg) => {

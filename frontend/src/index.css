@@ -178,3 +178,25 @@ tr.row-open { background: var(--accent-soft); }
 .note-list { list-style: none; padding: 0; margin: 0; }
 .note-list li { padding: 0.6rem 0; border-bottom: 1px solid var(--border); }
 .note-list li:last-child { border-bottom: none; }
+
+/* ---------- Muscle Map ---------- */
+.muscle-legend { gap: 1rem; margin: 0.5rem 0 1rem; font-size: 0.85rem; color: var(--muted); }
+.legend-item { display: inline-flex; align-items: center; gap: 0.35rem; }
+.legend-swatch { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
+.muscle-groups { display: grid; gap: 1.25rem; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.muscle-group h3 { margin: 0; }
+.muscle-tiles { display: grid; gap: 0.5rem; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); margin-top: 0.5rem; }
+.muscle-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.2rem;
+  padding: 0.6rem 0.75rem;
+  border: 2px solid transparent;
+  border-radius: var(--radius);
+  text-align: left;
+}
+.muscle-tile:hover { border-color: var(--text); }
+.muscle-tile.open { border-color: var(--text); box-shadow: 0 0 0 2px #fff inset; }
+.muscle-name { font-size: 0.85rem; font-weight: 600; }
+.muscle-count { font-size: 1.4rem; font-weight: 700; font-variant-numeric: tabular-nums; }
