@@ -11,6 +11,7 @@ import os
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from datetime import date, datetime, timedelta
+from bisect import bisect_right
 
 import db
 import pymysql
@@ -462,15 +463,14 @@ def list_sessions():
         with db.get_mysql().cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
+        add_bodyweight_volume(user_id, rows)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-    # Convert MySQL types to plain JSON values
+    # Convert dates to plain JSON values
     for row in rows:
         row["started_at"] = row["started_at"].isoformat()
         row["session_date"] = row["session_date"].isoformat()
-        row["volume_kg"] = float(row["volume_kg"])
-        row["bodyweight_reps"] = int(row["bodyweight_reps"])
 
     return jsonify(rows)
 
@@ -1042,6 +1042,426 @@ def delete_metric():
     if result.deleted_count == 0:
         return jsonify({"error": "no entry for that day"}), 404
     return jsonify({"deleted": day.date().isoformat()})
+
+
+# ============================================================
+# NOTES (MongoDB)
+# ============================================================
+NOTE_TEXT_MAX = 1000
+NOTE_TAGS_MAX = 5
+
+
+def note_to_json(doc):
+    doc.pop("_id", None)
+    doc["date"] = doc["date"].isoformat()
+    return doc
+
+
+# ------------------------------------------------------------
+# Notes: one user's notes, newest first (MongoDB)
+# Required query param:
+#   user_id
+# Optional query params:
+#   limit   how many notes (default 20, max 100)
+#   start, end   YYYY-MM-DD, both days included
+# Uses the user_date_desc index (access pattern 2).
+# ------------------------------------------------------------
+@app.get("/api/notes")
+def list_notes():
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+    limit = min(max(request.args.get("limit", 20, type=int), 1), 100)
+
+    query = {"user_id": user_id}
+    date_filter = {}
+    if request.args.get("start"):
+        start = parse_day(request.args["start"])
+        if start is None:
+            return jsonify({"error": "start must be YYYY-MM-DD"}), 400
+        date_filter["$gte"] = start
+    if request.args.get("end"):
+        end = parse_day(request.args["end"])
+        if end is None:
+            return jsonify({"error": "end must be YYYY-MM-DD"}), 400
+        date_filter["$lt"] = end + timedelta(days=1)   # include the whole end day
+    if date_filter:
+        query["date"] = date_filter
+
+    try:
+        docs = db.get_mongo().workout_notes.find(query).sort("date", -1).limit(limit)
+        return jsonify([note_to_json(d) for d in docs])
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ------------------------------------------------------------
+# Notes: add or replace a session's note (MongoDB)
+# Body: {"feeling": 4, "soreness": 2, "text": "Felt strong",
+#        "tags": ["new pr"]}            text and tags are optional
+# user_id and date are copied from the MySQL session, so the
+# note always matches its session.
+# Returns 201 for a new note, 200 for a replaced note.
+# ------------------------------------------------------------
+@app.put("/api/sessions/<int:session_id>/note")
+def save_note(session_id):
+    body = request.get_json(silent=True) or {}
+
+    for field in ("feeling", "soreness"):
+        value = body.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or not (1 <= value <= 5):
+            return jsonify({"error": f"{field} must be a whole number from 1 to 5"}), 400
+
+    text = (body.get("text") or "").strip()
+    if len(text) > NOTE_TEXT_MAX:
+        return jsonify({"error": f"text must be {NOTE_TEXT_MAX} characters or less"}), 400
+
+    tags = body.get("tags")
+    if tags is not None:
+        if (not isinstance(tags, list) or len(tags) > NOTE_TAGS_MAX
+                or not all(isinstance(t, str) and t.strip() for t in tags)):
+            return jsonify({"error": f"tags must be a list of up to {NOTE_TAGS_MAX} words"}), 400
+        tags = [t.strip().lower() for t in tags]
+
+    try:
+        with db.get_mysql().cursor() as cur:
+            cur.execute(
+                "SELECT user_id, started_at FROM sessions WHERE session_id = %s",
+                (session_id,),
+            )
+            session = cur.fetchone()
+        if session is None:
+            return jsonify({"error": "session not found"}), 404
+
+        doc = {
+            "session_id": session_id,
+            "user_id": session["user_id"],
+            "date": session["started_at"],
+            "feeling": body["feeling"],
+            "soreness": body["soreness"],
+            "text": text,
+        }
+        if tags:
+            doc["tags"] = tags
+
+        result = db.get_mongo().workout_notes.replace_one(
+            {"session_id": session_id}, doc, upsert=True
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    status = 201 if result.upserted_id is not None else 200
+    return jsonify(note_to_json(doc)), status
+
+
+# ------------------------------------------------------------
+# Notes: delete a session's note (MongoDB)
+# ------------------------------------------------------------
+@app.delete("/api/sessions/<int:session_id>/note")
+def delete_note(session_id):
+    try:
+        result = db.get_mongo().workout_notes.delete_one({"session_id": session_id})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    if result.deleted_count == 0:
+        return jsonify({"error": "note not found"}), 404
+    return jsonify({"deleted": session_id})
+
+
+# ============================================================
+# SUMMARIES (MySQL and MongoDB)
+# ============================================================
+PR_LIFTS = ("Bench Press", "Squat", "Deadlift")
+
+
+def read_dates(args):
+    """Read optional start and end (YYYY-MM-DD) from query params.
+    Returns (start, end, error)."""
+    try:
+        start = date.fromisoformat(args["start"]) if args.get("start") else None
+        end = date.fromisoformat(args["end"]) if args.get("end") else None
+    except ValueError:
+        return None, None, "start and end must be YYYY-MM-DD"
+    return start, end, None
+
+
+def add_bodyweight_volume(user_id, rows):
+    """Add body weight to each session's volume.
+    total_volume_kg = volume_kg + body weight on that day * bodyweight_reps.
+    Loads the user's weigh ins from MongoDB once (user_date_unique index),
+    then finds the latest one on or before each session date."""
+    days, weights = [], []
+    if rows:
+        last_day = max(r["session_date"] for r in rows)
+        docs = db.get_mongo().body_metrics.find(
+            {"user_id": user_id,
+             "weight_kg": {"$exists": True},
+             "date": {"$lte": datetime(last_day.year, last_day.month, last_day.day)}},
+            {"_id": 0, "date": 1, "weight_kg": 1},
+        ).sort("date", 1)
+        for d in docs:
+            days.append(d["date"].date())
+            weights.append(d["weight_kg"])
+
+    for r in rows:
+        i = bisect_right(days, r["session_date"]) - 1
+        body_weight = weights[i] if i >= 0 else 0
+        r["volume_kg"] = float(r["volume_kg"])
+        r["bodyweight_reps"] = int(r["bodyweight_reps"])
+        r["total_volume_kg"] = round(r["volume_kg"] + body_weight * r["bodyweight_reps"], 1)
+    return rows
+
+
+def period_key(day, period):
+    if period == "week":
+        return (day - timedelta(days=day.weekday())).isoformat()   # Monday
+    if period == "month":
+        return day.strftime("%Y-%m")
+    return str(day.year)
+
+
+# ------------------------------------------------------------
+# Summary: volume and workout count by week, month, or year
+# Required query param:
+#   user_id
+# Optional query params:
+#   period   week (default), month, or year. Weeks start Monday.
+#   start, end   YYYY-MM-DD, both days included
+# Reads the session_volume view (sessions, sets, exercises) and
+# adds body weight from MongoDB for bodyweight exercises.
+# Oldest period first, for a chart.
+# ------------------------------------------------------------
+@app.get("/api/summary/volume")
+def volume_summary():
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+    period = request.args.get("period", "week")
+    if period not in ("week", "month", "year"):
+        return jsonify({"error": "period must be week, month, or year"}), 400
+    start, end, error = read_dates(request.args)
+    if error:
+        return jsonify({"error": error}), 400
+
+    sql = """
+        SELECT session_id, session_date, duration_sec, set_count,
+               volume_kg, bodyweight_reps
+        FROM session_volume
+        WHERE user_id = %s AND duration_sec IS NOT NULL
+    """
+    params = [user_id]
+    if start:
+        sql += " AND started_at >= %s"
+        params.append(start)
+    if end:
+        sql += " AND started_at < %s"
+        params.append(end + timedelta(days=1))
+    sql += " ORDER BY started_at"
+
+    try:
+        with db.get_mysql().cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        add_bodyweight_volume(user_id, rows)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    groups = {}
+    for r in rows:
+        key = period_key(r["session_date"], period)
+        g = groups.setdefault(key, {"period": key, "workouts": 0, "sets": 0,
+                                    "volume_kg": 0.0, "duration_min": 0})
+        g["workouts"] += 1
+        g["sets"] += int(r["set_count"])
+        g["volume_kg"] += r["total_volume_kg"]
+        g["duration_min"] += round((r["duration_sec"] or 0) / 60)
+
+    result = sorted(groups.values(), key=lambda g: g["period"])
+    for g in result:
+        g["volume_kg"] = round(g["volume_kg"], 1)
+    return jsonify({"period": period, "rows": result})
+
+
+# ------------------------------------------------------------
+# Summary: personal bests for Bench Press, Squat, and Deadlift
+# Required query param:
+#   user_id
+# For each lift it returns two results. Joins sets, sessions, and exercises.
+#   1. Heaviest weight ever lifted, with its reps and first date.
+#   2. Best estimated 1 rep max (Epley: weight x (1 + reps / 30),
+#      or just the weight for a single rep). This can come from a
+#      lighter set with more reps, so it is ranked separately.
+# ------------------------------------------------------------
+@app.get("/api/summary/prs")
+def personal_bests():
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+
+    sql = """
+        SELECT exercise_name, weight_kg, reps, achieved_on, session_id,
+               est_1rm_kg, rank_by_weight, rank_by_1rm
+        FROM (
+            SELECT e.name AS exercise_name, st.weight_kg, st.reps,
+                   DATE(s.started_at) AS achieved_on, s.session_id,
+                   CASE WHEN st.reps = 1 THEN st.weight_kg
+                        ELSE st.weight_kg * (1 + st.reps / 30) END AS est_1rm_kg,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY e.exercise_id
+                       ORDER BY st.weight_kg DESC, st.reps DESC, s.started_at
+                   ) AS rank_by_weight,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY e.exercise_id
+                       ORDER BY CASE WHEN st.reps = 1 THEN st.weight_kg
+                                     ELSE st.weight_kg * (1 + st.reps / 30) END DESC,
+                                s.started_at
+                   ) AS rank_by_1rm
+            FROM sets st
+            JOIN sessions s  ON s.session_id = st.session_id
+            JOIN exercises e ON e.exercise_id = st.exercise_id
+            WHERE s.user_id = %s AND e.name IN (%s, %s, %s)
+        ) ranked
+        WHERE rank_by_weight = 1 OR rank_by_1rm = 1
+    """
+    try:
+        with db.get_mysql().cursor() as cur:
+            cur.execute(sql, (user_id, *PR_LIFTS))
+            rows = cur.fetchall()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    heaviest = {r["exercise_name"]: r for r in rows if r["rank_by_weight"] == 1}
+    best_1rm = {r["exercise_name"]: r for r in rows if r["rank_by_1rm"] == 1}
+
+    # Always return all three lifts, in the same order, even if never done
+    result = []
+    for lift in PR_LIFTS:
+        h = heaviest.get(lift)
+        b = best_1rm.get(lift)
+        result.append({
+            "exercise_name": lift,
+            "weight_kg": float(h["weight_kg"]) if h else None,
+            "reps": h["reps"] if h else None,
+            "achieved_on": h["achieved_on"].isoformat() if h else None,
+            "session_id": h["session_id"] if h else None,
+            "est_1rm_kg": round(float(b["est_1rm_kg"]), 1) if b else None,
+            "est_1rm_from": f'{float(b["weight_kg"])} kg x {b["reps"]}' if b else None,
+            "est_1rm_on": b["achieved_on"].isoformat() if b else None,
+        })
+    return jsonify(result)
+
+
+# ------------------------------------------------------------
+# Summary: muscle map, sets per muscle in a date range
+# Required query param:
+#   user_id
+# Optional query params:
+#   start, end   YYYY-MM-DD, both days included
+# Joins muscles, exercise_muscles, sets, and sessions (4 tables).
+# Every muscle is listed, with 0 if it was not trained.
+# primary_sets counts sets where the muscle was a main target,
+# secondary_sets counts sets where it helped.
+# ------------------------------------------------------------
+@app.get("/api/summary/muscles")
+def muscle_map():
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+    start, end, error = read_dates(request.args)
+    if error:
+        return jsonify({"error": error}), 400
+
+    # Date filters go in the JOIN, not WHERE, so untrained muscles keep a 0 row
+    session_filter = "s.user_id = %s"
+    params = [user_id]
+    if start:
+        session_filter += " AND s.started_at >= %s"
+        params.append(start)
+    if end:
+        session_filter += " AND s.started_at < %s"
+        params.append(end + timedelta(days=1))
+
+    sql = f"""
+        SELECT m.muscle_id, m.name, m.muscle_group,
+               COUNT(CASE WHEN em.role = 'primary'   AND s.session_id IS NOT NULL THEN 1 END) AS primary_sets,
+               COUNT(CASE WHEN em.role = 'secondary' AND s.session_id IS NOT NULL THEN 1 END) AS secondary_sets
+        FROM muscles m
+        LEFT JOIN exercise_muscles em ON em.muscle_id = m.muscle_id
+        LEFT JOIN sets st             ON st.exercise_id = em.exercise_id
+        LEFT JOIN sessions s          ON s.session_id = st.session_id AND {session_filter}
+        GROUP BY m.muscle_id, m.name, m.muscle_group
+        ORDER BY FIELD(m.muscle_group, 'chest', 'back', 'shoulders', 'arms', 'core', 'legs'), m.name
+    """
+    try:
+        with db.get_mysql().cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    for r in rows:
+        r["primary_sets"] = int(r["primary_sets"])
+        r["secondary_sets"] = int(r["secondary_sets"])
+        r["total_sets"] = r["primary_sets"] + r["secondary_sets"]
+    return jsonify(rows)
+
+
+# ------------------------------------------------------------
+# Summary: sessions that trained one muscle
+# Required query param:
+#   user_id
+# Optional query params:
+#   start, end   YYYY-MM-DD, both days included
+#   role         primary to count only main target sets
+# Used when you click a muscle on the muscle map.
+# Joins sessions, sets, exercise_muscles, exercises, and plans.
+# ------------------------------------------------------------
+@app.get("/api/muscles/<int:muscle_id>/sessions")
+def sessions_for_muscle(muscle_id):
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+    start, end, error = read_dates(request.args)
+    if error:
+        return jsonify({"error": error}), 400
+    role = request.args.get("role")
+    if role not in (None, "primary"):
+        return jsonify({"error": "role must be primary or left out"}), 400
+
+    sql = """
+        SELECT s.session_id, s.started_at, p.name AS plan_name,
+               COUNT(*) AS muscle_sets,
+               GROUP_CONCAT(DISTINCT e.name ORDER BY e.name SEPARATOR ', ') AS exercises
+        FROM sessions s
+        JOIN sets st              ON st.session_id = s.session_id
+        JOIN exercise_muscles em  ON em.exercise_id = st.exercise_id
+        JOIN exercises e          ON e.exercise_id = st.exercise_id
+        LEFT JOIN plans p         ON p.plan_id = s.plan_id
+        WHERE s.user_id = %s AND em.muscle_id = %s
+    """
+    params = [user_id, muscle_id]
+    if role == "primary":
+        sql += " AND em.role = 'primary'"
+    if start:
+        sql += " AND s.started_at >= %s"
+        params.append(start)
+    if end:
+        sql += " AND s.started_at < %s"
+        params.append(end + timedelta(days=1))
+    sql += " GROUP BY s.session_id, s.started_at, p.name ORDER BY s.started_at DESC"
+
+    try:
+        with db.get_mysql().cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    for r in rows:
+        r["started_at"] = r["started_at"].isoformat()
+        r["muscle_sets"] = int(r["muscle_sets"])
+    return jsonify(rows)
 
 if __name__ == "__main__":
     port = int(os.getenv("FLASK_PORT", "5001"))
