@@ -1408,6 +1408,9 @@ def personal_bests():
             "session_id": h["session_id"] if h else None,
             "est_1rm_kg": round(float(b["est_1rm_kg"]), 1) if b else None,
             "est_1rm_from": f'{float(b["weight_kg"])} kg x {b["reps"]}' if b else None,
+            # Raw numbers for the set behind the estimate, so the frontend can show lb
+            "est_1rm_weight_kg": float(b["weight_kg"]) if b else None,
+            "est_1rm_reps": b["reps"] if b else None,
             "est_1rm_on": b["achieved_on"].isoformat() if b else None,
         })
     return jsonify(result)

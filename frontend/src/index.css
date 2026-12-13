@@ -154,3 +154,27 @@ button.big { padding: 0.6rem 1.2rem; font-weight: 600; }
 .section-title { margin-top: 1.25rem; padding-top: 0.75rem; border-top: 1px solid var(--border); }
 .badge-tag { background: var(--accent-soft); color: var(--accent); }
 tr.row-open { background: var(--accent-soft); }
+
+/* ---------- Dashboard ---------- */
+.stat-row { margin-bottom: 0; }
+.stat-tile { margin-bottom: 1rem; }
+.stat-value { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.button-group { gap: 0.3rem; }
+.chart-pair { display: grid; gap: 1.5rem; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); margin-top: 0.5rem; }
+.chart-pair h3 { margin-bottom: 0.25rem; }
+.chart-tooltip {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 0.4rem; }
+.table-view { margin-top: 0.75rem; }
+.table-view summary { cursor: pointer; }
+.table-view table { margin-top: 0.5rem; }
+.pr-card { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.75rem 1rem; }
+.pr-estimate { margin-top: 0.5rem; padding-top: 0.5rem; border-top: 1px solid var(--border); }
+.note-list { list-style: none; padding: 0; margin: 0; }
+.note-list li { padding: 0.6rem 0; border-bottom: 1px solid var(--border); }
+.note-list li:last-child { border-bottom: none; }
