@@ -8,7 +8,7 @@
 // All weights are typed in the user's units and sent as kg.
 // ------------------------------------------------------------
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import * as api from '../api'
 import { useUser } from '../UserContext'
 import ExerciseBlock from '../components/ExerciseBlock'
@@ -114,6 +114,9 @@ function PlanStep({ session, plan, stopResult, onDone, onError }) {
 // ---------- The page ----------
 export default function LogSession() {
   const { user } = useUser()
+  // /log?plan=ID (from the Plans page) picks that plan on the start screen
+  const [searchParams] = useSearchParams()
+  const planFromLink = Number(searchParams.get('plan')) || null
   const [phase, setPhase] = useState('loading') // loading, idle, running, finished
   const [plans, setPlans] = useState([])
   const [selectedPlanId, setSelectedPlanId] = useState('')
@@ -164,6 +167,9 @@ export default function LogSession() {
         if (auto_closed > 0) autoClosedFor.current[user.user_id] = true
         if (cancelled) return
         setPlans(userPlans)
+        if (planFromLink && userPlans.some((p) => p.plan_id === planFromLink)) {
+          setSelectedPlanId(String(planFromLink))
+        }
         if (autoClosedFor.current[user.user_id]) {
           delete autoClosedFor.current[user.user_id]
           setMessage(
@@ -183,7 +189,7 @@ export default function LogSession() {
     return () => {
       cancelled = true
     }
-  }, [user, loadSession])
+  }, [user, loadSession, planFromLink])
 
   // Show the chosen plan's exercises before starting
   useEffect(() => {
