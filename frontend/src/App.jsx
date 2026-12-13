@@ -1,0 +1,23 @@
+// ------------------------------------------------------------
+// App: the list of pages. Each path shows one page inside Layout.
+// Pages are placeholders for now and get replaced one by one.
+// ------------------------------------------------------------
+import { Navigate, Route, Routes } from 'react-router-dom'
+import Layout from './components/Layout'
+import Placeholder from './pages/Placeholder'
+
+export default function App() {
+  return (
+    <Routes>
+      <Route element={<Layout />}>
+        <Route index element={<Placeholder title="Dashboard" />} />
+        <Route path="log" element={<Placeholder title="Log Session" />} />
+        <Route path="history" element={<Placeholder title="History" />} />
+        <Route path="muscles" element={<Placeholder title="Muscle Map" />} />
+        <Route path="metrics" element={<Placeholder title="Body Metrics" />} />
+        <Route path="plans" element={<Placeholder title="Plans" />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Route>
+    </Routes>
+  )
+}

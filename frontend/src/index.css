@@ -1,0 +1,115 @@
+/* ------------------------------------------------------------
+   Plain CSS for the whole app.
+   Colors are set once here as variables.
+   ------------------------------------------------------------ */
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --text: #1d2330;
+  --muted: #6b7280;
+  --border: #e3e6eb;
+  --accent: #2563eb;
+  --accent-soft: #e8efff;
+  --good: #15803d;
+  --good-soft: #e7f6ec;
+  --bad: #b91c1c;
+  --bad-soft: #fdecec;
+  --radius: 8px;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  line-height: 1.45;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+h1 { font-size: 1.5rem; margin: 0 0 1rem; }
+h2 { font-size: 1.15rem; margin: 0 0 0.75rem; }
+h3 { font-size: 1rem; margin: 0 0 0.5rem; }
+
+/* ---------- Layout ---------- */
+.topbar {
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  padding: 0.75rem 1.5rem 0;
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.topbar-row { display: flex; align-items: center; gap: 1.5rem; flex-wrap: wrap; }
+.brand { font-weight: 700; font-size: 1.1rem; }
+.nav { display: flex; gap: 0.25rem; margin-top: 0.6rem; flex-wrap: wrap; }
+.nav-link {
+  padding: 0.5rem 0.85rem;
+  color: var(--muted);
+  text-decoration: none;
+  border-bottom: 2px solid transparent;
+}
+.nav-link:hover { color: var(--text); }
+.nav-link.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.content { max-width: 1100px; margin: 0 auto; padding: 1.5rem; }
+
+/* ---------- User picker and status ---------- */
+.user-picker { display: flex; align-items: center; gap: 0.5rem; }
+.status-group { display: flex; gap: 0.4rem; margin-left: auto; }
+.status {
+  font-size: 0.75rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  background: var(--border);
+  color: var(--muted);
+}
+.status-ok { background: var(--good-soft); color: var(--good); }
+.status-bad { background: var(--bad-soft); color: var(--bad); }
+
+/* ---------- Building blocks for pages ---------- */
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem 1.25rem;
+  margin-bottom: 1rem;
+}
+.grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.row { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
+.spacer { flex: 1; }
+
+.muted { color: var(--muted); }
+.small { font-size: 0.85rem; }
+.error-text { color: var(--bad); }
+.message { padding: 0.6rem 0.9rem; border-radius: var(--radius); margin-bottom: 1rem; }
+.message-error { background: var(--bad-soft); color: var(--bad); }
+.message-ok { background: var(--good-soft); color: var(--good); }
+
+/* ---------- Forms ---------- */
+input, select, textarea, button { font: inherit; }
+input, select, textarea {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+}
+input[type='number'] { width: 6rem; }
+label { display: inline-flex; flex-direction: column; gap: 0.2rem; font-size: 0.9rem; }
+.user-picker { flex-direction: row; }
+
+button {
+  padding: 0.45rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.danger { color: var(--bad); }
+button.danger:hover { border-color: var(--bad); }
+button.selected { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+/* ---------- Tables ---------- */
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid var(--border); }
+th { font-size: 0.8rem; color: var(--muted); font-weight: 600; text-transform: uppercase; }
+tr.clickable { cursor: pointer; }
+tr.clickable:hover { background: var(--accent-soft); }
