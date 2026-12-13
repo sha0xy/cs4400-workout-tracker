@@ -5,13 +5,14 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
 import Layout from './components/Layout'
 import Placeholder from './pages/Placeholder'
+import LogSession from './pages/LogSession'
 
 export default function App() {
   return (
     <Routes>
       <Route element={<Layout />}>
         <Route index element={<Placeholder title="Dashboard" />} />
-        <Route path="log" element={<Placeholder title="Log Session" />} />
+        <Route path="log" element={<LogSession />} />
         <Route path="history" element={<Placeholder title="History" />} />
         <Route path="muscles" element={<Placeholder title="Muscle Map" />} />
         <Route path="metrics" element={<Placeholder title="Body Metrics" />} />
