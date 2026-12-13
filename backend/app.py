@@ -476,6 +476,65 @@ def list_sessions():
 
 
 # ------------------------------------------------------------
+# Sessions: auto close forgotten sessions
+# A session still running 24 hours after it started was almost
+# surely forgotten. Close it with a fixed 2 hour duration so it
+# counts in history and summaries, and does not block a new start.
+# The sets table has no timestamps, so "inactive" is measured
+# from started_at.
+# ------------------------------------------------------------
+STALE_SESSION_HOURS = 24
+AUTO_CLOSE_DURATION_SEC = 2 * 60 * 60
+
+
+def close_stale_sessions(cur, user_id):
+    """Close this user's forgotten sessions. Returns how many were closed."""
+    cur.execute(
+        "UPDATE sessions SET duration_sec = %s "
+        "WHERE user_id = %s AND duration_sec IS NULL "
+        "AND started_at < NOW() - INTERVAL %s HOUR",
+        (AUTO_CLOSE_DURATION_SEC, user_id, STALE_SESSION_HOURS),
+    )
+    return cur.rowcount
+
+
+# ------------------------------------------------------------
+# Sessions: the user's running session, if any (MySQL)
+# Required query param:
+#   user_id
+# First auto closes forgotten sessions (see above), then returns
+# the running session, or null if there is none.
+# Used by the Log Session page to resume after a refresh.
+# Note: this GET can change data, but running it twice gives the
+# same result, so it is safe to call on every page load.
+# ------------------------------------------------------------
+@app.get("/api/sessions/running")
+def running_session():
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+
+    conn = db.get_mysql()
+    try:
+        with conn.cursor() as cur:
+            auto_closed = close_stale_sessions(cur, user_id)
+            cur.execute(
+                "SELECT session_id, plan_id, started_at FROM sessions "
+                "WHERE user_id = %s AND duration_sec IS NULL "
+                "ORDER BY started_at DESC LIMIT 1",
+                (user_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+
+    if row:
+        row["started_at"] = row["started_at"].isoformat()
+    return jsonify({"running": row, "auto_closed": auto_closed})
+
+# ------------------------------------------------------------
 # Session helpers
 # ------------------------------------------------------------
 def is_number(value):
@@ -526,6 +585,8 @@ def start_session():
     conn = db.get_mysql()
     try:
         with conn.cursor() as cur:
+            # A forgotten session should not block a new one
+            close_stale_sessions(cur, user_id)
             cur.execute(
                 "SELECT session_id FROM sessions WHERE user_id = %s AND duration_sec IS NULL",
                 (user_id,),
