@@ -865,6 +865,184 @@ def delete_set(set_id):
 
     return jsonify({"deleted": set_id})
 
+
+# ------------------------------------------------------------
+# Body metric helpers
+# ------------------------------------------------------------
+# Allowed range for each measurement. Anything outside is a typo.
+METRIC_RANGES = {
+    "weight_kg":    (20, 400),
+    "body_fat_pct": (2, 70),
+    "waist_cm":     (30, 200),
+}
+
+
+def parse_day(text):
+    """Turn 'YYYY-MM-DD' into a datetime at midnight, which is how
+    body_metrics stores dates. Returns None if the text is bad."""
+    try:
+        d = date.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return datetime(d.year, d.month, d.day)
+
+
+def user_exists(user_id):
+    """MongoDB has no foreign keys, so check the user in MySQL."""
+    with db.get_mysql().cursor() as cur:
+        cur.execute("SELECT 1 FROM users WHERE user_id = %s", (user_id,))
+        return cur.fetchone() is not None
+
+
+def metric_to_json(doc):
+    doc.pop("_id", None)
+    doc["date"] = doc["date"].date().isoformat()
+    return doc
+
+
+def body_weight_on(user_id, day):
+    """Latest logged body weight on or before a day, or None.
+    Uses the user_date_unique index. Used for bodyweight volume."""
+    doc = db.get_mongo().body_metrics.find_one(
+        {"user_id": user_id, "date": {"$lte": day}, "weight_kg": {"$exists": True}},
+        sort=[("date", -1)],
+    )
+    return doc["weight_kg"] if doc else None
+
+
+# ------------------------------------------------------------
+# Metrics: one user's body metrics in a date range (MongoDB)
+# Required query param:
+#   user_id
+# Optional query params (YYYY-MM-DD, both days included):
+#   start, end
+# Oldest first, for the trend chart.
+# Uses the user_date_unique index (access pattern 1).
+# ------------------------------------------------------------
+@app.get("/api/metrics")
+def list_metrics():
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+
+    query = {"user_id": user_id}
+    date_filter = {}
+    if request.args.get("start"):
+        start = parse_day(request.args["start"])
+        if start is None:
+            return jsonify({"error": "start must be YYYY-MM-DD"}), 400
+        date_filter["$gte"] = start
+    if request.args.get("end"):
+        end = parse_day(request.args["end"])
+        if end is None:
+            return jsonify({"error": "end must be YYYY-MM-DD"}), 400
+        date_filter["$lte"] = end
+    if date_filter:
+        query["date"] = date_filter
+
+    try:
+        docs = db.get_mongo().body_metrics.find(query).sort("date", 1)
+        return jsonify([metric_to_json(d) for d in docs])
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ------------------------------------------------------------
+# Metrics: latest entry on or before a day (MongoDB)
+# Required query param:
+#   user_id
+# Optional query param:
+#   date   YYYY-MM-DD, defaults to today
+# ------------------------------------------------------------
+@app.get("/api/metrics/latest")
+def latest_metric():
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+
+    day = parse_day(request.args.get("date") or date.today().isoformat())
+    if day is None:
+        return jsonify({"error": "date must be YYYY-MM-DD"}), 400
+
+    try:
+        doc = db.get_mongo().body_metrics.find_one(
+            {"user_id": user_id, "date": {"$lte": day}}, sort=[("date", -1)]
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    if doc is None:
+        return jsonify({"error": "no metrics logged yet"}), 404
+    return jsonify(metric_to_json(doc))
+
+
+# ------------------------------------------------------------
+# Metrics: log body metrics for a day (MongoDB)
+# Body: {"user_id": 1, "date": "2026-12-13",
+#        "weight_kg": 80.5, "body_fat_pct": 15.2, "waist_cm": 82}
+# Every measurement is optional, but send at least one.
+# If the day already has an entry, the new one replaces it
+# (the unique index allows one entry per user per day).
+# Returns 201 for a new day, 200 for a replaced day.
+# ------------------------------------------------------------
+@app.post("/api/metrics")
+def log_metric():
+    body = request.get_json(silent=True) or {}
+    user_id = body.get("user_id")
+    if not isinstance(user_id, int):
+        return jsonify({"error": "user_id is required"}), 400
+
+    day = parse_day(body.get("date") or date.today().isoformat())
+    if day is None:
+        return jsonify({"error": "date must be YYYY-MM-DD"}), 400
+    if day.date() > date.today():
+        return jsonify({"error": "date cannot be in the future"}), 400
+
+    doc = {"user_id": user_id, "date": day}
+    for field, (low, high) in METRIC_RANGES.items():
+        value = body.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not (low <= value <= high):
+            return jsonify({"error": f"{field} must be between {low} and {high}"}), 400
+        doc[field] = round(float(value), 1)
+
+    if len(doc) == 2:
+        return jsonify({"error": "send at least one of " + ", ".join(METRIC_RANGES)}), 400
+
+    try:
+        if not user_exists(user_id):
+            return jsonify({"error": "user does not exist"}), 400
+        result = db.get_mongo().body_metrics.replace_one(
+            {"user_id": user_id, "date": day}, doc, upsert=True
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    status = 201 if result.upserted_id is not None else 200
+    return jsonify(metric_to_json(doc)), status
+
+
+# ------------------------------------------------------------
+# Metrics: delete one day's entry (MongoDB)
+# Query params: user_id, date (YYYY-MM-DD)
+# ------------------------------------------------------------
+@app.delete("/api/metrics")
+def delete_metric():
+    user_id = request.args.get("user_id", type=int)
+    day = parse_day(request.args.get("date"))
+    if user_id is None or day is None:
+        return jsonify({"error": "user_id and date (YYYY-MM-DD) are required"}), 400
+
+    try:
+        result = db.get_mongo().body_metrics.delete_one({"user_id": user_id, "date": day})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    if result.deleted_count == 0:
+        return jsonify({"error": "no entry for that day"}), 404
+    return jsonify({"deleted": day.date().isoformat()})
+
 if __name__ == "__main__":
     port = int(os.getenv("FLASK_PORT", "5001"))
     app.run(host="127.0.0.1", port=port, debug=True)
