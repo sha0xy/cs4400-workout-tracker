@@ -9,6 +9,7 @@ import LogSession from './pages/LogSession'
 import History from './pages/History'
 import Dashboard from './pages/Dashboard'
 import MuscleMap from './pages/MuscleMap'
+import BodyMetrics from './pages/BodyMetrics'
 
 export default function App() {
   return (
@@ -18,7 +19,7 @@ export default function App() {
         <Route path="log" element={<LogSession />} />
         <Route path="history" element={<History />} />
         <Route path="muscles" element={<MuscleMap />} />
-        <Route path="metrics" element={<Placeholder title="Body Metrics" />} />
+        <Route path="metrics" element={<BodyMetrics />} />
         <Route path="plans" element={<Placeholder title="Plans" />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>

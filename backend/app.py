@@ -1066,7 +1066,8 @@ def log_metric():
             continue
         if not isinstance(value, (int, float)) or isinstance(value, bool) or not (low <= value <= high):
             return jsonify({"error": f"{field} must be between {low} and {high}"}), 400
-        doc[field] = round(float(value), 1)
+        # 2 decimals, so pounds converted to kg come back as the same pounds
+        doc[field] = round(float(value), 2)
 
     if len(doc) == 2:
         return jsonify({"error": "send at least one of " + ", ".join(METRIC_RANGES)}), 400
