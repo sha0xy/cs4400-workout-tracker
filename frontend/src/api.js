@@ -63,6 +63,8 @@ export const deletePlan = (planId) => del(`/plans/${planId}`)
 // Sessions: range is { start, end } as YYYY-MM-DD
 export const getSessions = (userId, range = {}) => get('/sessions', { user_id: userId, ...range })
 export const getSession = (sessionId) => get(`/sessions/${sessionId}`)
+// Returns { running: session or null, auto_closed: count }. Also closes forgotten sessions.
+export const getRunningSession = (userId) => get('/sessions/running', { user_id: userId })
 export const startSession = (userId, planId = null) => post('/sessions', { user_id: userId, plan_id: planId })
 export const stopSession = (sessionId) => post(`/sessions/${sessionId}/stop`)
 export const updateSession = (sessionId, changes) => put(`/sessions/${sessionId}`, changes)

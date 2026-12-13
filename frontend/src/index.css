@@ -147,3 +147,10 @@ button.big { padding: 0.6rem 1.2rem; font-weight: 600; }
 .note-form label { display: flex; }
 .note-form textarea, .note-form input { width: 100%; max-width: 600px; }
 .scale button { min-width: 2.2rem; }
+
+/* ---------- History ---------- */
+.detail { border-color: var(--accent); }
+.detail .exercise-block { border-style: dashed; }
+.section-title { margin-top: 1.25rem; padding-top: 0.75rem; border-top: 1px solid var(--border); }
+.badge-tag { background: var(--accent-soft); color: var(--accent); }
+tr.row-open { background: var(--accent-soft); }
