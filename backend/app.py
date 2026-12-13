@@ -10,6 +10,7 @@ import os
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from datetime import date, datetime, timedelta
 
 import db
 import pymysql
@@ -416,6 +417,453 @@ def save_session_as_plan(session_id):
 
     return jsonify({"plan_id": plan_id, "exercises": exercises}), status
 
+
+# ------------------------------------------------------------
+# Sessions: one user's workout history (MySQL)
+# Required query param:
+#   user_id
+# Optional query params (YYYY-MM-DD, both days included):
+#   start, end
+# Uses the session_volume view for set counts and volume, and
+# joins plans for the plan name. Newest first.
+# ------------------------------------------------------------
+@app.get("/api/sessions")
+def list_sessions():
+    user_id = request.args.get("user_id", type=int)
+    if user_id is None:
+        return jsonify({"error": "user_id is required"}), 400
+
+    try:
+        start = date.fromisoformat(request.args["start"]) if request.args.get("start") else None
+        end = date.fromisoformat(request.args["end"]) if request.args.get("end") else None
+    except ValueError:
+        return jsonify({"error": "start and end must be YYYY-MM-DD"}), 400
+
+    sql = """
+        SELECT v.*, s.plan_id, p.name AS plan_name
+        FROM session_volume v
+        JOIN sessions s    ON s.session_id = v.session_id
+        LEFT JOIN plans p  ON p.plan_id = s.plan_id
+        WHERE v.user_id = %s
+    """
+    params = [user_id]
+
+    if start:
+        sql += " AND v.started_at >= %s"
+        params.append(start)
+    if end:
+        # Include the whole end day
+        sql += " AND v.started_at < %s"
+        params.append(end + timedelta(days=1))
+
+    sql += " ORDER BY v.started_at DESC"
+
+    try:
+        with db.get_mysql().cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    # Convert MySQL types to plain JSON values
+    for row in rows:
+        row["started_at"] = row["started_at"].isoformat()
+        row["session_date"] = row["session_date"].isoformat()
+        row["volume_kg"] = float(row["volume_kg"])
+        row["bodyweight_reps"] = int(row["bodyweight_reps"])
+
+    return jsonify(rows)
+
+
+# ------------------------------------------------------------
+# Session helpers
+# ------------------------------------------------------------
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def session_exercise_summary(cur, session_id):
+    """Exercises done in a session, in the order first done, with set counts."""
+    cur.execute(
+        """
+        SELECT exercise_id, COUNT(*) AS set_count
+        FROM sets
+        WHERE session_id = %s
+        GROUP BY exercise_id
+        ORDER BY MIN(set_id)
+        """,
+        (session_id,),
+    )
+    return [(r["exercise_id"], int(r["set_count"])) for r in cur.fetchall()]
+
+
+def plan_exercise_summary(cur, plan_id):
+    """Exercises in a plan, in order, with target set counts."""
+    cur.execute(
+        "SELECT exercise_id, target_sets FROM plan_exercises WHERE plan_id = %s ORDER BY position",
+        (plan_id,),
+    )
+    return [(r["exercise_id"], r["target_sets"]) for r in cur.fetchall()]
+
+
+# ------------------------------------------------------------
+# Sessions: start a session (MySQL)
+# Body: {"user_id": 1, "plan_id": 2}   plan_id is optional
+# Sets started_at to now. duration_sec stays NULL until stopped.
+# A user can only have one running session at a time (409).
+# ------------------------------------------------------------
+@app.post("/api/sessions")
+def start_session():
+    body = request.get_json(silent=True) or {}
+    user_id = body.get("user_id")
+    plan_id = body.get("plan_id")
+
+    if not isinstance(user_id, int):
+        return jsonify({"error": "user_id is required"}), 400
+    if plan_id is not None and not isinstance(plan_id, int):
+        return jsonify({"error": "plan_id must be a number"}), 400
+
+    conn = db.get_mysql()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT session_id FROM sessions WHERE user_id = %s AND duration_sec IS NULL",
+                (user_id,),
+            )
+            running = cur.fetchone()
+            if running:
+                return jsonify({"error": "a session is already running",
+                                "session_id": running["session_id"]}), 409
+
+            if plan_id is not None:
+                cur.execute("SELECT user_id FROM plans WHERE plan_id = %s", (plan_id,))
+                plan = cur.fetchone()
+                if plan is None or plan["user_id"] != user_id:
+                    return jsonify({"error": "plan not found for this user"}), 400
+
+            cur.execute(
+                "INSERT INTO sessions (user_id, plan_id, started_at) VALUES (%s, %s, NOW())",
+                (user_id, plan_id),
+            )
+            session_id = cur.lastrowid
+        conn.commit()
+    except pymysql.err.IntegrityError as e:
+        conn.rollback()
+        return integrity_error_response(e)
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify({"session_id": session_id}), 201
+
+
+# ------------------------------------------------------------
+# Sessions: stop the timer (MySQL)
+# Sets duration_sec from started_at to now.
+# Also reports plan_changed, so the app can ask
+# "Do you want to update the plan?" It is true when the
+# exercises, their order, or their set counts differ from the plan.
+# ------------------------------------------------------------
+@app.post("/api/sessions/<int:session_id>/stop")
+def stop_session(session_id):
+    conn = db.get_mysql()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT plan_id, duration_sec FROM sessions WHERE session_id = %s",
+                (session_id,),
+            )
+            session = cur.fetchone()
+            if session is None:
+                return jsonify({"error": "session not found"}), 404
+            if session["duration_sec"] is not None:
+                return jsonify({"error": "session already stopped"}), 409
+
+            cur.execute(
+                "UPDATE sessions SET duration_sec = TIMESTAMPDIFF(SECOND, started_at, NOW()) "
+                "WHERE session_id = %s",
+                (session_id,),
+            )
+            cur.execute("SELECT duration_sec FROM sessions WHERE session_id = %s", (session_id,))
+            duration_sec = cur.fetchone()["duration_sec"]
+
+            plan_changed = False
+            if session["plan_id"] is not None:
+                plan_changed = (
+                    session_exercise_summary(cur, session_id)
+                    != plan_exercise_summary(cur, session["plan_id"])
+                )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify({
+        "session_id": session_id,
+        "duration_sec": duration_sec,
+        "plan_id": session["plan_id"],
+        "plan_changed": plan_changed,
+    })
+
+
+# ------------------------------------------------------------
+# Sessions: one session with its sets and its note
+# Reads MySQL (sessions, plans, sets, exercises) and
+# MongoDB (workout_notes, found by the session_unique index).
+# ------------------------------------------------------------
+@app.get("/api/sessions/<int:session_id>")
+def get_session(session_id):
+    try:
+        with db.get_mysql().cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.session_id, s.user_id, s.plan_id, p.name AS plan_name,
+                       s.started_at, s.duration_sec
+                FROM sessions s
+                LEFT JOIN plans p ON p.plan_id = s.plan_id
+                WHERE s.session_id = %s
+                """,
+                (session_id,),
+            )
+            session = cur.fetchone()
+            if session is None:
+                return jsonify({"error": "session not found"}), 404
+
+            cur.execute(
+                """
+                SELECT st.set_id, st.exercise_id, e.name AS exercise_name, e.category,
+                       st.set_number, st.weight_kg, st.reps
+                FROM sets st
+                JOIN exercises e ON e.exercise_id = st.exercise_id
+                WHERE st.session_id = %s
+                ORDER BY st.set_id
+                """,
+                (session_id,),
+            )
+            sets = cur.fetchall()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    for row in sets:
+        row["weight_kg"] = float(row["weight_kg"])
+    session["started_at"] = session["started_at"].isoformat()
+    session["sets"] = sets
+
+    try:
+        note = db.get_mongo().workout_notes.find_one({"session_id": session_id}, {"_id": 0})
+        if note and isinstance(note.get("date"), datetime):
+            note["date"] = note["date"].isoformat()
+        session["note"] = note
+    except Exception as e:
+        session["note"] = None
+        session["note_error"] = str(e)
+
+    return jsonify(session)
+
+
+# ------------------------------------------------------------
+# Sessions: edit start time and/or duration (MySQL)
+# Body: {"started_at": "2026-12-12T18:30:00", "duration_sec": 3600}
+# ------------------------------------------------------------
+@app.put("/api/sessions/<int:session_id>")
+def update_session(session_id):
+    body = request.get_json(silent=True) or {}
+    updates, params = [], []
+
+    if "started_at" in body:
+        try:
+            started_at = datetime.fromisoformat(body["started_at"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "started_at must be YYYY-MM-DDTHH:MM:SS"}), 400
+        if started_at > datetime.now():
+            return jsonify({"error": "started_at cannot be in the future"}), 400
+        updates.append("started_at = %s")
+        params.append(started_at)
+
+    if "duration_sec" in body:
+        duration = body["duration_sec"]
+        if not isinstance(duration, int) or isinstance(duration, bool) or duration < 0:
+            return jsonify({"error": "duration_sec must be a whole number, 0 or more"}), 400
+        updates.append("duration_sec = %s")
+        params.append(duration)
+
+    if not updates:
+        return jsonify({"error": "send started_at and/or duration_sec"}), 400
+
+    conn = db.get_mysql()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE sessions SET {', '.join(updates)} WHERE session_id = %s",
+                (*params, session_id),
+            )
+            cur.execute("SELECT session_id FROM sessions WHERE session_id = %s", (session_id,))
+            if cur.fetchone() is None:
+                return jsonify({"error": "session not found"}), 404
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify({"session_id": session_id})
+
+
+# ------------------------------------------------------------
+# Sessions: delete a session (MySQL and MongoDB)
+# MySQL deletes its sets by ON DELETE CASCADE.
+# There are no foreign keys across databases, so the app
+# deletes the session's MongoDB note itself.
+# ------------------------------------------------------------
+@app.delete("/api/sessions/<int:session_id>")
+def delete_session(session_id):
+    conn = db.get_mysql()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM sessions WHERE session_id = %s", (session_id,))
+            deleted = cur.rowcount
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+
+    if deleted == 0:
+        return jsonify({"error": "session not found"}), 404
+
+    result = {"deleted": session_id, "note_deleted": False}
+    try:
+        res = db.get_mongo().workout_notes.delete_one({"session_id": session_id})
+        result["note_deleted"] = res.deleted_count == 1
+    except Exception as e:
+        # The session is gone. Report the leftover note instead of failing.
+        result["note_error"] = str(e)
+
+    return jsonify(result)
+
+
+# ------------------------------------------------------------
+# Sets: add a set to a session (MySQL)
+# Body: {"exercise_id": 1, "weight_kg": 80, "reps": 6}
+# set_number is the next number for that exercise in the session.
+# For bodyweight exercises, weight_kg is the added weight (0 if none).
+# ------------------------------------------------------------
+@app.post("/api/sessions/<int:session_id>/sets")
+def add_set(session_id):
+    body = request.get_json(silent=True) or {}
+    exercise_id = body.get("exercise_id")
+    weight_kg = body.get("weight_kg", 0)
+    reps = body.get("reps")
+
+    if not isinstance(exercise_id, int):
+        return jsonify({"error": "exercise_id is required"}), 400
+    if not is_number(weight_kg) or weight_kg < 0:
+        return jsonify({"error": "weight_kg must be 0 or more"}), 400
+    if not isinstance(reps, int) or isinstance(reps, bool) or reps <= 0:
+        return jsonify({"error": "reps must be a whole number above 0"}), 400
+
+    conn = db.get_mysql()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT session_id FROM sessions WHERE session_id = %s", (session_id,))
+            if cur.fetchone() is None:
+                return jsonify({"error": "session not found"}), 404
+
+            cur.execute(
+                "SELECT COALESCE(MAX(set_number), 0) + 1 AS next_num "
+                "FROM sets WHERE session_id = %s AND exercise_id = %s",
+                (session_id, exercise_id),
+            )
+            set_number = cur.fetchone()["next_num"]
+
+            cur.execute(
+                "INSERT INTO sets (session_id, exercise_id, set_number, weight_kg, reps) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (session_id, exercise_id, set_number, round(weight_kg, 2), reps),
+            )
+            set_id = cur.lastrowid
+        conn.commit()
+    except pymysql.err.IntegrityError as e:
+        conn.rollback()
+        return integrity_error_response(e)
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify({"set_id": set_id, "set_number": set_number}), 201
+
+
+# ------------------------------------------------------------
+# Sets: edit a set's weight and/or reps (MySQL)
+# Body: {"weight_kg": 82.5, "reps": 5}
+# ------------------------------------------------------------
+@app.put("/api/sets/<int:set_id>")
+def update_set(set_id):
+    body = request.get_json(silent=True) or {}
+    updates, params = [], []
+
+    if "weight_kg" in body:
+        if not is_number(body["weight_kg"]) or body["weight_kg"] < 0:
+            return jsonify({"error": "weight_kg must be 0 or more"}), 400
+        updates.append("weight_kg = %s")
+        params.append(round(body["weight_kg"], 2))
+    if "reps" in body:
+        reps = body["reps"]
+        if not isinstance(reps, int) or isinstance(reps, bool) or reps <= 0:
+            return jsonify({"error": "reps must be a whole number above 0"}), 400
+        updates.append("reps = %s")
+        params.append(reps)
+
+    if not updates:
+        return jsonify({"error": "send weight_kg and/or reps"}), 400
+
+    conn = db.get_mysql()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE sets SET {', '.join(updates)} WHERE set_id = %s",
+                (*params, set_id),
+            )
+            cur.execute("SELECT set_id FROM sets WHERE set_id = %s", (set_id,))
+            if cur.fetchone() is None:
+                return jsonify({"error": "set not found"}), 404
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify({"set_id": set_id})
+
+
+# ------------------------------------------------------------
+# Sets: delete a set (MySQL)
+# Later sets of the same exercise move up one number,
+# so set numbers stay 1, 2, 3 with no gaps.
+# ------------------------------------------------------------
+@app.delete("/api/sets/<int:set_id>")
+def delete_set(set_id):
+    conn = db.get_mysql()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT session_id, exercise_id, set_number FROM sets WHERE set_id = %s",
+                (set_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return jsonify({"error": "set not found"}), 404
+
+            cur.execute("DELETE FROM sets WHERE set_id = %s", (set_id,))
+            cur.execute(
+                "UPDATE sets SET set_number = set_number - 1 "
+                "WHERE session_id = %s AND exercise_id = %s AND set_number > %s "
+                "ORDER BY set_number",
+                (row["session_id"], row["exercise_id"], row["set_number"]),
+            )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify({"deleted": set_id})
 
 if __name__ == "__main__":
     port = int(os.getenv("FLASK_PORT", "5001"))
